@@ -136,7 +136,7 @@ class ProcessingSettings:
                 settings['OUTPUT_CHANNEL_NAMES'][str(index)] = name
         return settings
 
-    def batch_request(self, inputs, external):
+    def batch_request(self, inputs, external, discovery_errors):
         if not inputs:
             raise ValueError("Check at least one Z-stack to process.")
         indices = self.processing_indices()
@@ -149,7 +149,7 @@ class ProcessingSettings:
         settings = self.deconvolution_settings(indices, batch=True)
         if settings["OUTPUT_FORMAT"] not in OUTPUT_FORMATS:
             raise ValueError("Select a valid output format.")
-        settings.update(INPUT_FILES=inputs,
+        settings.update(INPUT_FILES=inputs, DISCOVERY_ERRORS=discovery_errors,
                         PSF_SOURCE="internal" if generator else "external",
                         PSF_GENERATION_PARAMETERS=generator)
         return dict(kind="batch", single=False, generator=generator, settings=settings,

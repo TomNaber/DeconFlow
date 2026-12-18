@@ -32,7 +32,7 @@ def composite(channels, axis, preferences, contrast=None):
         selected = preferences.get(str(channel["index"]), {}).get("color", "Original")
         color = NAMED_COLORS.get(selected, channel["color"])
         low, high = channel["range"]
-        intensity = np.clip((channel[axis].astype(np.float32) - low) / (high - low), 0, 1)
+        intensity = np.clip((channel[axis].astype(np.float64) - low) / (high - low), 0, 1)
         if contrast:
             intensity = apply_contrast(intensity, contrast.get(channel["index"], NEUTRAL_CONTRAST))
         result += intensity[..., None] * np.asarray(color, dtype=np.float32)

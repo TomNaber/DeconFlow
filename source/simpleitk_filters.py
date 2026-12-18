@@ -30,7 +30,10 @@ two methods; the median's selected neighbourhood may include Z.
         return result
     if method not in ('Gaussian filter', 'Median filter', 'Bilateral filter'):
         raise ValueError('Select None, Median filter, Gaussian filter or Bilateral filter.')
-    data = np.asarray(result) if method == 'Median filter' else np.asarray(result, dtype=np.float32)
+    data = np.asarray(result)
+    if method != 'Median filter':
+        # Wide integer samples and double-precision inputs lose information in float32.
+        data = data.astype(np.result_type(data.dtype, np.float32), copy=False)
     if data.ndim not in (2, 3) or not data.size:
         raise ValueError('SimpleITK filtering requires a nonempty XY image or ZYX volume.')
     if method == 'Median filter':
@@ -59,7 +62,6 @@ two methods; the median's selected neighbourhood may include Z.
         intensity = float(settings.get('sigma_intensity', 1000.0))
         if not np.isfinite(intensity) or intensity <= 0:
             raise ValueError('Bilateral intensity tolerance must be finite and positive.')
-        data = np.nan_to_num(data, copy=True, nan=0.0, posinf=0.0, neginf=0.0)
         filt = sitk.BilateralImageFilter()
         filt.SetDomainSigma(sigma)
         filt.SetRangeSigma(intensity)

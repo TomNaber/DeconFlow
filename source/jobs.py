@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from source.psf_channels import psf_filename, read_psf_channels
-from source.scene_export import destination, processing_tag
+from source.scene_export import destination, preflight, processing_tag
 from source.scene_io import Dataset
 
 
@@ -147,6 +147,7 @@ def targets(job, stop):
             scene = reader.select(entry["index"])
             if len(entries) == 1 and any(i >= scene.shape[1] for i in indices):
                 raise ValueError(f"Missing selected channel in {scene.label}")
+            preflight(scene, settings["OUTPUT_FORMAT"], any(i < scene.shape[1] for i in indices))
             family, name = destination(scene, settings["OUTPUT_FORMAT"], tag,
                                        disambiguate=entry.get("disambiguate", False))
         path = output / name

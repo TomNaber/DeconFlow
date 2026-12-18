@@ -89,9 +89,9 @@ class BatchReport:
                                           application_version=runpy.run_path(str(Path(__file__).resolve().parent.parent / 'app_version.py'))['__version__']),
                          channel_index_convention='zero-based',
                          algorithm='ImageJ CLIJx DeconvolveRichardsonLucyFFT (RL-TV)',
-                         input_conversion='Processed channels use float32 with nonfinite and negative values set to zero. Native IMS int8 storage is interpreted as unsigned bytes.',
+                         input_conversion='GPU RL uses float32 and zeroes negative inputs. Raw filters retain signed intensities. Processing rejects nonfinite pixels. Native IMS int8 storage is unsigned.',
                          psf_conversion='float32; nonfinite and negative values set to zero; normalized to unit sum',
-                         output_conversion='Integer outputs are rounded after whole-scene overflow-only scaling. Each scene records its output dtype and scale factor.',
+                         output_conversion='Unprocessed values are copied exactly. Only processed integer channels share overflow-only scaling and rounding. Each channel records its factor.',
                          console_log='', psfs=[], files=[])
         self.save()
 

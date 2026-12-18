@@ -238,3 +238,4 @@ class JobWindow:
         self.run.configure(text=f"Run checked jobs ({count})")
         enable(self.run, idle and count and not q.app.process and not q.app.view_loading)
         enable(self.cancel, q.active and not q.stop.is_set())
+

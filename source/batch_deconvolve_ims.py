@@ -19,7 +19,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from source.scene_io import Dataset, discover
-from source.scene_export import destination, encode, output_dtype, processing_tag, publish, validate_output, write_scene
+from source.scene_export import destination, encode, display_ranges, preflight, processing_tag, publish, validate_output, write_scene
 
 from imagej_runtime import launch_command, java_environment, runtime_info
 from platform_support import process_session_options, stop_process_tree
@@ -36,6 +36,7 @@ INPUT_DIR = ROOT / "examples"
 PREVIEW_HANDOFF = None
 PROGRESS_FILE = None
 _preview = None
+DISCOVERY_ERRORS = []
 INPUT_FILES = None  # Explicit input paths, or None to process the entire input folder.
 PSF_DIR = ROOT / "psfs"
 OUTPUT_DIR = ROOT / "dcv"
@@ -99,14 +100,27 @@ def load_psfs():
     return channels, psfs
 
 
-def read_volume(reader, time_index, channel_index, *, preserve=False):
+def read_volume(reader, time_index, channel_index, *, preserve=False, deconvolving=True, record=None):
     raw = reader.volume(time_index, channel_index)
     if preserve:
         return np.ascontiguousarray(raw)
-    image = np.asarray(raw, dtype=np.float32)
-    np.nan_to_num(image, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-    np.maximum(image, 0.0, out=image)
-    return np.ascontiguousarray(image)
+    if not np.isfinite(raw).all():
+        raise ValueError(f"Nonfinite input at T{time_index + 1}, C{channel_index + 1}. "
+                         "Correct the invalid pixels before processing.")
+    if not deconvolving:
+        return np.ascontiguousarray(raw)
+    image = np.array(raw, dtype=np.float32, order="C", copy=True)
+    if not np.isfinite(image).all():
+        raise ValueError("Input exceeds the float32 range of the GPU deconvolution backend.")
+    negatives = int(np.count_nonzero(image < 0))
+    if negatives:
+        print(f"RL requires nonnegative input. Setting {negatives} negative pixels to zero "
+              f"at T{time_index+1}, C{channel_index+1}.")
+        if record is not None:
+            record.setdefault('negative_inputs_zeroed', []).append(
+                dict(time=time_index, channel=channel_index, count=negatives))
+        np.maximum(image, 0.0, out=image)
+    return image
 
 
 def duration(seconds):
@@ -287,7 +301,7 @@ def post_process(result, settings, spacing_zyx=None, *, backend='simpleitk'):
 def deconvolve(reader, output, channels, psfs, n_timepoints, n_channels, record=None,
                *, file_index=1, n_files=1):
     spacing_zyx = tuple(v or fallback for v,fallback in zip(reader.scene.spacing, SPACING_FALLBACK))
-    channel_maxima = [-np.inf] * n_channels
+    bounds = [(np.inf, -np.inf)] * n_channels
     for time_index in range(n_timepoints):
         for channel_index in range(n_channels):
             progress(status="channel", index=file_index, channel=channel_index+1)
@@ -306,7 +320,8 @@ def deconvolve(reader, output, channels, psfs, n_timepoints, n_channels, record=
             preserve = psfs[channel_index] is None and not filter_enabled
             with ProgressLine(label, 'Reading input', delay=1, timings=timings,
                               total_started=channel_started).running():
-                image = read_volume(reader, time_index, channel_index, preserve=preserve)
+                image = read_volume(reader, time_index, channel_index, preserve=preserve,
+                                    deconvolving=psfs[channel_index] is not None, record=record)
             if preserve:
                 print(f"{label}: keeping original channel", flush=True)
                 result = image
@@ -315,24 +330,23 @@ def deconvolve(reader, output, channels, psfs, n_timepoints, n_channels, record=
                                   timings=timings, total_started=channel_started,
                                   iterations=CHANNEL_ITERATIONS.get(str(channel_index), ITERATIONS),
                                   regularization=CHANNEL_REGULARIZATION.get(str(channel_index), RLTV_REGULARIZATION))
+                if not np.isfinite(result).all():
+                    raise ValueError(f"{label} returned nonfinite pixels.")
                 if _preview is not None and time_index == 0:
                     _preview.attempt(_preview.capture_raw, channel_index, result)
                 if filter_enabled:
                     with ProgressLine(label, f"Post-processing ({post['filter']})",
                                       timings=timings, total_started=channel_started).running():
                         result = post_process(result, post, spacing_zyx=spacing_zyx)
-                result = np.asarray(result, dtype=np.float32)
-                np.nan_to_num(result, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                if filter_enabled and not np.isfinite(result).all():
+                    raise ValueError(f"{label} filter returned nonfinite pixels.")
             if preserve and _preview is not None and time_index == 0:
                 _preview.attempt(_preview.capture_raw, channel_index, result)
             with ProgressLine(label, 'Writing channel output', delay=1, timings=timings,
                               total_started=channel_started).running():
-                if np.issubdtype(result.dtype, np.floating) and not np.isfinite(result).all():
-                    finite = result[np.isfinite(result)]
-                    maximum = float(finite.max()) if finite.size else 0.0
-                else:
-                    maximum = float(result.max())
-                channel_maxima[channel_index] = max(channel_maxima[channel_index], maximum)
+                if not preserve:
+                    low, high = bounds[channel_index]
+                    bounds[channel_index] = min(low, float(result.min())), max(high, float(result.max()))
                 output[time_index, channel_index] = result
             del image, result
             gc.collect()
@@ -346,7 +360,7 @@ def deconvolve(reader, output, channels, psfs, n_timepoints, n_channels, record=
     progress(status="saving", index=file_index)
     if _preview is not None:
         _preview.attempt(_preview.activity)
-    return channel_maxima
+    return bounds
 
 
 def preserve_original_channel_metadata(input_path, output_path, indices):
@@ -380,6 +394,11 @@ def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_fil
             source_dtype=scene.dtype,
             voxel_size_zyx_um=scene.spacing,
         )
+        scene.spacing = tuple(v if v is not None else fallback
+                              for v, fallback in zip(scene.spacing, SPACING_FALLBACK))
+        if any(v is not None and (not np.isfinite(v) or v <= 0) for v in scene.spacing):
+            raise ValueError(f"Invalid voxel spacing for {scene.label}: {scene.spacing}")
+        record["effective_voxel_size_zyx_um"] = scene.spacing
         if output_path.exists() and not OVERWRITE:
             record.update(status="skipped", reason="Output exists and overwrite is disabled.")
             return
@@ -401,7 +420,7 @@ def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_fil
             if edit.get("color") and edit["color"] != "original":
                 scene.channels[i]["color"] = parse_color(edit["color"])
             for attr in ("excitation_nm", "emission_nm"):
-                if channels[position].get(attr) is not None:
+                if scene.channels[i].get(attr) is None and channels[position].get(attr) is not None:
                     scene.channels[i][attr] = channels[position][attr]
         record["channels"] = []
         for i, ch in enumerate(scene.channels):
@@ -426,10 +445,10 @@ def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_fil
         record.update(
             channel_count=len(scene.channels), output_channel_names=[ch["name"] for ch in scene.channels]
         )
-        dtype = output_dtype(scene.dtype)
-        # A float64 staging buffer exactly represents untreated uint32 pixels and
-        # processed float32 values in the same scene.
-        work_dtype = (
+        processed = {ch["index"] for ch in record["channels"] if ch["action"] != "preserve"}
+        dtype = preflight(scene, OUTPUT_FORMAT, bool(processed))
+        # Never pass 64-bit integer copies through floating point.
+        work_dtype = dtype if not processed else (
             np.float64 if np.dtype(scene.dtype).itemsize >= 4 and scene.dtype != "float32" else np.float32
         )
         if _preview is not None:
@@ -441,7 +460,7 @@ def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_fil
             ):
                 staged_path = Path(stage) / name
                 with mapped_volume(Path(work) / "processed", work_dtype, scene.shape) as staged:
-                    maxima = deconvolve(
+                    bounds = deconvolve(
                         reader,
                         staged,
                         scene.channels,
@@ -452,14 +471,16 @@ def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_fil
                         n_files=n_files,
                     )
                     with mapped_volume(Path(work) / "encoded", dtype, scene.shape) as output:
-                        factor = encode(staged, output, max(maxima))
-                        record.update(
-                            output_dtype=dtype.name, pre_scale_maximum=max(maxima), scale_factor=factor
-                        )
-                        print(
-                            f"{scene.label}: {dtype.name}, maximum {max(maxima):g}, scale factor {factor:.12g}"
-                        )
-                        ranges = [(0.0, max(1.0, m * factor)) for m in maxima]
+                        factor = encode(staged, output, bounds, processed)
+                        record.update(output_dtype=dtype.name, scale_factor=factor,
+                                      scale_applies_to_channels=sorted(processed))
+                        for ch in record["channels"]:
+                            i = ch["index"]
+                            ch["scale_factor"] = factor if i in processed else 1.0
+                            if i in processed:
+                                ch["pre_scale_range"] = bounds[i]
+                        print(f"{scene.label}: {dtype.name}, processed channels scale factor {factor:.12g}")
+                        ranges = display_ranges(output)
                         if _preview is not None:
                             for i in range(scene.shape[1]):
                                 _preview.attempt(_preview.capture_result, i, output[0, i])
@@ -470,12 +491,15 @@ def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_fil
                             scene,
                             ranges,
                             record,
+                            source_ome=reader.ome,
+                            imagej=reader.imagej,
                             follow=OUTPUT_FORMAT == "Follow input",
                         )
                         if family == scene.family == "Imaris":
-                            excluded = [i for i in range(scene.shape[1]) if i not in selected and factor == 1]
+                            excluded = [i for i in range(scene.shape[1]) if i not in processed
+                                        and scene.channels[i] == originals[i]]
                             preserve_original_channel_metadata(input_path, staged_path, excluded)
-                        validate_output(staged_path, output, scene)
+                        validate_output(staged_path, output, scene, reader, processed)
                 publish(staged_path, output_path, OVERWRITE)
             record["status"] = "completed"
             if _preview is not None:
@@ -504,7 +528,7 @@ def main():
     global _preview
     batch_started = perf_counter()
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    names = ('INPUT_DIR', 'INPUT_FILES', 'OUTPUT_FORMAT', 'OUTPUT_DIR', 'TEMP_DIR', 'PSF_DIR', 'PSF_FILES',
+    names = ('INPUT_DIR', 'INPUT_FILES', 'SPACING_FALLBACK', 'OUTPUT_FORMAT', 'OUTPUT_DIR', 'TEMP_DIR', 'PSF_DIR', 'PSF_FILES',
              'PSF_SOURCE', 'ITERATIONS', 'CHANNEL_ITERATIONS', 'CHANNEL_REGULARIZATION',
              'RLTV_REGULARIZATION', 'RLTV_NON_CIRCULANT',
              'FIJI_MEMORY', 'OVERWRITE', 'CHANNEL_EDITS', 'CHANNEL_INDICES',
@@ -528,7 +552,7 @@ def main():
             traceback.print_exc()
             raise
         else:
-            report.data['status'] = 'completed'
+            report.data['status'] = 'partial' if report.data['discovery_errors'] else 'completed'
         finally:
             if _session is not None:
                 ready = _session.directory / 'ready.json'
@@ -542,9 +566,11 @@ def main():
 
 
 def run_batch(report):
+    errors = report.data['discovery_errors'] = list(DISCOVERY_ERRORS)
     disambiguate = set()
     if INPUT_FILES is None:
-        scenes = [(Path(s.path),s.index) for s in discover(INPUT_DIR)]
+        print(f"Checking for images in {INPUT_DIR}…", flush=True)
+        scenes = [(Path(s.path),s.index) for s in discover(INPUT_DIR, errors.append)]
     else:
         scenes = []
         for entry in INPUT_FILES:
@@ -564,6 +590,26 @@ def run_batch(report):
     report.data['files'] = [dict(filename=p.name, input_path=str(p.resolve()), scene_index=i,
                                  status='pending') for p,i in scenes]
     report.save()
+    # Inspect the entire selection before any output or ImageJ job starts.
+    for (path, index), entry in zip(scenes, report.data['files']):
+        try:
+            with Dataset(path) as reader:
+                scene = reader.select(index)
+        except Exception:
+            # Explicitly selected unreadable inputs are reported in the per-file loop.
+            continue
+        indices = range(scene.shape[1]) if CHANNEL_INDICES is None else CHANNEL_INDICES
+        processing = any(
+            i < scene.shape[1] and (
+                not PSF_FILES or (pos < len(PSF_FILES) and PSF_FILES[pos] is not None)
+                or POST_PROCESSING and CHANNEL_POST_PROCESSING.get(str(i), {}).get("filter", "None") != "None"
+            ) for pos, i in enumerate(indices)
+        )
+        try:
+            preflight(scene, OUTPUT_FORMAT, processing)
+        except ValueError as error:
+            entry.update(status="failed", error=str(error))
+            raise
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     for path in (() if CHANNEL_INDICES == [] else (
         SOURCE_DIR / "fiji_rltv_worker.py",
@@ -618,7 +664,12 @@ def run_batch(report):
             report.save()
     if failed:
         raise RuntimeError(f"Batch finished with {len(failed)} failed files: {failed}")
-    print("\nBatch complete")
+    if errors:
+        print(f"Batch incomplete. {len(errors)} discovery errors:")
+        for error in errors:
+            print(f"  {error}")
+    else:
+        print("\nBatch complete")
 
 
 if __name__ == "__main__":

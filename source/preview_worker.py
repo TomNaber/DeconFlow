@@ -18,7 +18,7 @@ from source.console_progress import ProgressLine
 def display_range(volume):
     """Use 0–255 for 8-bit inputs and the image data range otherwise."""
     dtype = volume.dtype
-    if np.issubdtype(dtype, np.integer) and dtype.itemsize == 1:
+    if dtype == np.uint8:
         return 0.0, 255.0
     low, high = float(volume.min()), float(volume.max())
     if low == high:
@@ -32,10 +32,11 @@ def load_volume(path, index=0):
         scene = reader.select(index)
         for ch in scene.channels:
             volume = reader.volume(0,ch["index"])
-            if np.issubdtype(volume.dtype,np.floating):
+            invalid = volume.dtype.kind == "f" and not np.isfinite(volume).all()
+            if invalid:
                 volume = np.nan_to_num(volume,nan=0.,posinf=0.,neginf=0.)
             volumes.append(volume)
-            projections.append({**ch, "xy":volume.max(axis=0), "yz":volume.max(axis=2),
+            projections.append({**ch, "nonfinite": invalid, "xy":volume.max(axis=0), "yz":volume.max(axis=2),
                                 "range":display_range(volume)})
     return volumes, dict(path=scene.path,scene_index=index,label=scene.label,shape=scene.shape[2:],
                          spacing=tuple(v or 1.0 for v in scene.spacing), channels=projections,
@@ -129,6 +130,8 @@ class PreviewCache:
 
     def prepare(self, settings, stale=lambda: False):
         bounds = self.bounds(settings)
+        if bounds['z'][1] - bounds['z'][0] < 2:
+            raise ValueError("Select a preview stack with at least two Z slices.")
         crop_key = tuple(tuple(bounds[a]) for a in "zyx")
         selected = settings["CHANNEL_INDICES"]
         # One slot per loaded channel, retained even while that channel is disabled.
@@ -136,17 +139,20 @@ class PreviewCache:
         for index in selected:
             if stale():
                 return
-            volume, _ = self.volumes[index]
-            if self.inputs.get(index, (None,))[0] != crop_key:
+            volume, channel = self.volumes[index]
+            if channel.get("nonfinite"):
+                raise ValueError(f"Nonfinite input in channel {index + 1}. Correct invalid pixels before processing.")
+            fingerprint = channel_settings(settings, index)["PSF_FINGERPRINT"]
+            if fingerprint is not None and self.inputs.get(index, (None,))[0] != crop_key:
                 image = np.array(volume[tuple(slice(*bounds[a]) for a in "zyx")],
                                  dtype=np.float32, copy=True, order="C")
-                np.nan_to_num(image, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+                if not np.isfinite(image).all():
+                    raise ValueError("Input exceeds the float32 range of the GPU deconvolution backend.")
                 np.maximum(image, 0.0, out=image)
                 path = self.directory / f"input-{index}.tif"
                 tifffile.imwrite(path, image, photometric="minisblack", metadata={"axes": "ZYX"}, bigtiff=True)
                 self.inputs[index] = (crop_key, path)
                 del image
-            fingerprint = channel_settings(settings, index)["PSF_FINGERPRINT"]
             if fingerprint is None:
                 previous = self.psfs.pop(index, None)
                 if previous is not None:
@@ -218,7 +224,7 @@ def deconvolve_volume(cache, settings, directory, stale, initialized):
             print(f"{label}: reusing cached preview.", flush=True)
         else:
             if index in missing and processing["PSF_FILE"] is None:
-                result = np.array(volume[tuple(slice(*bounds[a]) for a in "zyx")], dtype=np.float32, copy=True)
+                result = volume[tuple(slice(*bounds[a]) for a in 'zyx')].copy()
                 cache.deconvolved[index] = (deconvolution_key(processing), result)
                 cache.results.pop(index, None)
             elif index in missing:
@@ -235,7 +241,6 @@ def deconvolve_volume(cache, settings, directory, stale, initialized):
                 cache.results.pop(index, None)
             else:
                 print(f"{label}: updating post-processing (cached deconvolution).", flush=True)
-            # Quantization sanitizes in place; preserve the unfiltered floating-point cache.
             post = processing["CHANNEL_POST_PROCESSING"]
             activity = f"Post-processing ({post['filter']})" if settings.get('POST_PROCESSING', False) and post.get('filter', 'None') != 'None' else 'Copying result'
             with ProgressLine(label, activity, delay=0 if activity.startswith('Post-processing') else 1,
@@ -245,6 +250,8 @@ def deconvolve_volume(cache, settings, directory, stale, initialized):
                     result = batch.post_process(result, post, spacing_zyx=cache.original["source_spacing"])
             with ProgressLine(label, 'Converting output and building preview projections',
                               timings=timings, total_started=channel_started).running():
+                if not np.isfinite(result).all():
+                    raise ValueError("Processing returned nonfinite pixels.")
                 stored = result
                 projection = {**channel, "xy": stored.max(axis=0), "yz": stored.max(axis=2),
                               "range": display_range(stored), "processing": processing}
@@ -285,7 +292,7 @@ def import_batch_sample(directory, manifest, cache_directory, previous):
                               "CHANNEL_POST_PROCESSING": {}}
         processing = channel_settings(channel_config, index)
         raw = np.load(Path(directory) / "sample" / f"raw-{index}.npy", allow_pickle=False)
-        if raw.shape != tuple(original["shape"]) or raw.dtype != np.float32:
+        if raw.shape != tuple(original["shape"]) or raw.dtype.kind not in 'iuf':
             raise ValueError("Batch preview volume does not match the original image")
         cache.deconvolved[index] = (deconvolution_key(processing), raw)
         channel = cache.volumes[index][1]

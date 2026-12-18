@@ -24,11 +24,13 @@ from tkinter.scrolledtext import ScrolledText
 
 from app_version import __version__, APP_NAME, AUTHOR, REPOSITORY_URL
 from source.channel_adjustment import ChannelAdjustment, NEUTRAL_CONTRAST, contrast_range
-from source.scene_io import channel as scene_channel, discover, OUTPUT_FORMATS
+from source.scene_io import channel as scene_channel, OUTPUT_FORMATS
 from source.processing_settings import ProcessingSettings
+from source.scene_export import preflight
 from source.edit_ims_channels import NAMED_COLORS
 from source.median_kernels import MEDIAN_KERNELS, kernel_label
 from source.platform_support import process_session_options, stop_process_tree
+from source.input_scanner import FolderScanner
 from source.input_selector import InputSelector
 from source.job_queue import JobQueue
 from source.interaction import scroll_pixels
@@ -208,11 +210,12 @@ class Application:
         self.export_folder = tk.StringVar()
         self.import_display = tk.StringVar()
         self.scan_generation = 0
-        self.scan_lock = threading.Lock()
+        self.scanner = FolderScanner(self.events)
         self.scanning = False
         self.input_folder = None
         self.input_scenes = []
         self.preset_channels = []
+        self.discovery_errors = []
         self.unchecked_inputs = set()
         self.scene_settings = {}
         self.settings_scene = None
@@ -767,24 +770,15 @@ class Application:
         folder = Path(value).expanduser().absolute() if value else None
         self.input_folder = folder
         self.scan_generation += 1
-        generation = self.scan_generation
+        if self.scanning:
+            self.scanner.close()
+            self.append_log("Previous image scan cancelled.\n")
         self.scanning = True
         self.show_input_selection()
         self.preview.set_disabled(True)
-        def scan():
-            messages = []
-            with self.scan_lock:
-                if generation != self.scan_generation:
-                    return
-                folder_resolved = folder
-                try:
-                    folder_resolved = folder.resolve() if folder else None
-                    scenes = discover(folder_resolved,messages.append,recursive=True) if folder_resolved and folder_resolved.is_dir() else []
-                except Exception as error:
-                    messages.append(str(error))
-                    scenes = []
-            self.events.put(('scan',generation,folder_resolved,scenes,messages))
-        threading.Thread(target=scan,daemon=True).start()
+        if folder:
+            self.append_log(f"Checking for images in {folder} and its subfolders…\n")
+        self.scanner.start(folder,self.scan_generation)
 
     def select_scene(self):
         scene = self.preview.selected_scene
@@ -1256,6 +1250,14 @@ class Application:
             if not input_files:
                 raise ValueError('Check at least one Z-stack to process.')
         indices = self.preview.selected_channels if kind=='preview' else (self.enabled_indices() if kind=='view' else self.processing_indices())
+        if kind == 'batch':
+            selected = {(entry['path'], entry['index']) for entry in input_files}
+            output_format = self.fields['Deconvolution']['OUTPUT_FORMAT'][0].get()
+            for scene in self.input_scenes:
+                if scene.key in selected:
+                    preflight(scene, output_format, any(i < scene.shape[1] for i in indices))
+        elif kind == 'preview' and self.preview.selected_scene:
+            preflight(self.preview.selected_scene, 'Follow input', True)
         if not indices and kind != 'batch':
             raise ValueError('Select at least one input channel.')
         if indices and not self.can_resolve(indices):
@@ -1270,7 +1272,8 @@ class Application:
                 self.fields['Deconvolution']['OUTPUT_DIR'][0].set(folder)
             external = ({i:self.selected_assignment(i) for i in self.enabled_indices()}
                         if self.source.get()=='external' else {})
-            request = self.processing_settings().batch_request(input_files, external)
+            request = self.processing_settings().batch_request(
+                input_files, external, [] if single else self.discovery_errors)
         else:
             generator = self.generator_settings() if self.source.get()=='internal' and any(i in self.enabled_indices() for i in indices) else None
             settings = None if kind=='view' else self.deconvolution_settings(indices,require_psfs=False)
@@ -1640,6 +1643,7 @@ class Application:
                 if generation == self.scan_generation:
                     self.scanning = False
                     self.input_folder, self.input_scenes = folder, scenes
+                    self.discovery_errors = messages
                     if self.jobs.loading_state:
                         self.jobs.restore_selection()
                     self.update_input_preview()
@@ -1694,8 +1698,14 @@ class Application:
                                 self.continue_request(request,catalog)
                         else:
                             elapsed = perf_counter() - running['request']['started']
-                            self.log(f'Run finished successfully in {elapsed:.1f}s total (including preparation and saving).\n')
-                            self.finish_batch()
+                            if running['settings'].get('DISCOVERY_ERRORS'):
+                                self.log(f'Run finished in {elapsed:.1f}s with input discovery errors. See batch report.\n')
+                            else:
+                                self.log(f'Run finished successfully in {elapsed:.1f}s total (including preparation and saving).\n')
+                            if self.jobs.active and running['settings'].get('DISCOVERY_ERRORS'):
+                                self.finish_batch('Input discovery errors. See the report and refresh the input folder.')
+                            else:
+                                self.finish_batch()
                     else:
                         self.log('Job cancelled.\n' if cancelled else f'Job failed (exit code {event[2]}). See output above.\n')
                         if self.jobs.active:
@@ -1860,6 +1870,7 @@ class Application:
         if any(job.status!='Completed' or job.checked for job in self.jobs.items):
             if not messagebox.askyesno('Discard job queue?', 'Quitting will discard unfinished jobs. Quit anyway?',parent=self.window):
                 return
+        self.scanner.close()
         self.cancel_psf_sync()
         self.field_widgets['INPUT_DIR'].close()
         self.preview.close()

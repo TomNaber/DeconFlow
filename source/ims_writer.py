@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import re
+from app_version import APP_NAME, __version__
 from datetime import datetime, timedelta
 from itertools import product
 from pathlib import Path
@@ -81,11 +82,11 @@ def _parameter_sections(
     image["NumberOfChannels"] = str(sizes["c"])
     image["Unit"] = "um"
 
-    processing = sections.setdefault("RedLionfish", {})
+    processing = sections.setdefault(APP_NAME, {})
     processing.update(
         {
-            "ApplicationName": "Fiji CLIJ2-FFT RL-TV batch",
-            "ApplicationVersion": "1.4",
+            "ApplicationName": APP_NAME,
+            "ApplicationVersion": __version__,
             "DataType": dtype,
             "AxisOrder": "TCZYX",
         }
@@ -155,6 +156,7 @@ def write_imaris(
     source_ims=None,
     scene=None,
     channel_colors=None,
+    actions=(),
 ):
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +187,7 @@ def write_imaris(
         data.dtype.name,
     )
 
+    sections[APP_NAME]["ChannelActions"] = ", ".join(actions)
     class Progress(writer.CallbackClass):
         def RecordProgress(self, progress, total_bytes_written):
             print(
@@ -202,8 +205,8 @@ def write_imaris(
         writer.ImageSize(**blocks),
         str(output_path),
         writer.Options(),
-        "Fiji CLIJ2-FFT RL-TV batch",
-        "1.4",
+        APP_NAME,
+        __version__,
         Progress(),
     )
     try:
@@ -221,7 +224,7 @@ def write_imaris(
             _parameters(sections),
             _times(source, sizes["t"]),
             _colors(source, channel_ranges, channel_colors),
-            True,
+            False,  # Preserve explicit ranges instead of SDK histogram auto-contrast.
         )
         print()
     finally:
@@ -229,10 +232,17 @@ def write_imaris(
     # The SDK replaces RecordingDate with the first frame timestamp in Finish.
     # Retain the acquisition origin for time series that start at nonzero DeltaT.
     recording_date = source["Image"].get("RecordingDate")
-    if recording_date:
-        from source.edit_ims_channels import _set_text_attribute
-        with h5py.File(output_path, "r+") as handle:
-            image_info = handle["DataSetInfo/Image"]
-            if _text(image_info.attrs.get("RecordingDate")) != recording_date:
-                _set_text_attribute(image_info, "RecordingDate", recording_date)
+    from source.edit_ims_channels import _set_text_attribute
+    with h5py.File(output_path, "r+") as handle:
+        image_info = handle["DataSetInfo/Image"]
+        if recording_date:
+            _set_text_attribute(image_info, "RecordingDate", recording_date)
+        # Native extents use single precision, which loses calibration for large stage offsets.
+        for axis in range(3):
+            for prefix in ("ExtMin", "ExtMax"):
+                key = f"{prefix}{axis}"
+                _set_text_attribute(image_info, key, source["Image"][key])
+        for i, limits in enumerate(channel_ranges):
+            _set_text_attribute(handle[f"DataSetInfo/Channel {i}"], "ColorRange",
+                                " ".join(map(_number, limits)))
     return output_path

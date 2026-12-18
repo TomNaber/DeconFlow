@@ -1,5 +1,6 @@
 """Discover acquisitions and read one full-resolution ZYX channel at a time."""
 
+import json
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -14,6 +15,21 @@ from source.channel_metadata import text
 AXES = "TCZYX"
 OUTPUT_FORMATS = ("Follow input", "Imaris", "TIFF", "BigTIFF", "OME-TIFF", "OME-Zarr")
 TIFF_EXTENSIONS = {".tif", ".tiff", ".btf", ".tf2", ".tf8", ".bigtiff"}
+ITK_EXTENSIONS = {".nii", ".nrrd", ".nhdr", ".mrc"}
+# Bio-Formats also advertises generic documents, sidecars and 2D photographs.
+# Probe only acquisition or volume entry points. Readers find their own sidecars.
+ACQUISITION_EXTENSIONS = TIFF_EXTENSIONS | ITK_EXTENSIONS | {
+    ".ims", ".czi", ".lsm", ".zvi", ".lif", ".liff", ".lei", ".lms", ".nd2",
+    ".nd", ".stk", ".oib", ".oif", ".oir", ".vsi", ".dv", ".r3d", ".ics",
+    ".ids", ".msr", ".obf", ".obsep", ".ome", ".pic", ".flex", ".c01",
+    ".htd", ".xdce", ".ch5", ".im3", ".qptiff", ".scn", ".svs", ".ndpi",
+    ".ndpis", ".vms", ".vws", ".afi", ".sld", ".sif", ".spe", ".sdt",
+    ".cxd", ".i2i", ".ipw", ".ipl", ".ipm", ".mvd2", ".naf", ".pnl",
+    ".rcpnl", ".dcm", ".mnc", ".inr", ".aim", ".fdf", ".fits",
+    ".dm2", ".dm3", ".dm4", ".hed", ".rec", ".am", ".amiramesh", ".hx",
+    ".al3d", ".acff", ".afm", ".jpk", ".sxm", ".sm2", ".sm3", ".xqd", ".xqf",
+}
+COMPOUND_EXTENSIONS = (".nii.gz", ".ome.xml")
 
 
 @dataclass
@@ -30,6 +46,7 @@ class Scene:
     acquired: str | None = None
     planes: list = field(default_factory=list)
     ngff: str | None = None
+    bigtiff: bool = False
     series_count: int = 1
     origin: tuple = (0.0, 0.0, 0.0)  # ZYX, micrometers
 
@@ -140,6 +157,8 @@ class Dataset:
         self.path = Path(path).resolve()
         self.files = {self.path}
         self.resources = ExitStack()
+        self.ome = None
+        self.imagej = None
 
     def __enter__(self):
         try:
@@ -172,6 +191,33 @@ class Dataset:
             self.files.update(
                 Path(f.filehandle.path).resolve() for f in self.handle._files.values()
             )
+        elif (suffix in ITK_EXTENSIONS or path.name.lower().endswith(".nii.gz")
+              or suffix in {".hdr", ".img"} and path.with_suffix(".hdr").exists()
+              and path.with_suffix(".img").exists()):
+            # These volumes are already supported by the bundled ITK readers.
+            # Avoid Bio-Formats flipping MRC rows and serializing invalid NIfTI XML.
+            import SimpleITK as sitk
+
+            self.family = "ITK"
+            self.indices = [0]
+            self.handle = sitk.ImageFileReader()
+            if suffix in {".hdr", ".img"}:
+                path = path.with_suffix(".hdr")
+                self.files.update((path, path.with_suffix(".img")))
+            self.handle.SetFileName(str(path))
+            self.handle.ReadImageInformation()
+            if suffix in {".nhdr", ".nrrd"}:
+                self.nrrd_units = None
+                with path.open("rb") as header:
+                    for line in header:
+                        if not line.strip():
+                            break
+                        key, _, value = line.partition(b":")
+                        if key.lower() == b"data file":
+                            self.files.add((path.parent / value.strip().decode()).resolve())
+                        if key.lower() == b"space units":
+                            import shlex
+                            self.nrrd_units = shlex.split(value.decode())
         elif path.is_dir():
             import zarr
 
@@ -213,6 +259,8 @@ class Dataset:
             raise ValueError(f"Missing scene {index + 1} in {self.path.name}")
         if self.family == "Imaris":
             scene = self._ims()
+        elif self.family == "ITK":
+            scene = self._itk()
         elif self.family in ("TIFF", "BigTIFF", "OME-TIFF"):
             scene = self._tiff(index)
         else:
@@ -220,6 +268,32 @@ class Dataset:
         scene.series_count = len(self.indices)
         self.scene = scene
         return scene
+
+    def _itk(self):
+        import SimpleITK as sitk
+
+        reader = self.handle
+        dim = reader.GetDimension()
+        if dim != 3 or reader.GetNumberOfComponents() != 1:
+            raise ValueError("This reader requires a scalar 3D Z-stack.")
+        if not np.allclose(np.reshape(reader.GetDirection(), (3, 3)), np.eye(3)):
+            raise ValueError("Non-axis-aligned or reversed coordinates. Reorient the stack before export.")
+        if hasattr(self, "nrrd_units"):
+            factors = ([imagej_unit_factor(u, "um") for u in self.nrrd_units]
+                       if self.nrrd_units else [None] * 3)
+            if len(factors) != 3:
+                raise ValueError("Expected three spatial units in the NRRD header.")
+        elif self.path.suffix.lower() == ".mrc":
+            factors = [1e-4] * 3  # Angstroms
+        else:
+            factors = [1000.] * 3  # ITK normalizes NIfTI spatial units to mm.
+        spacing = tuple(v * f if f else None for v, f in zip(reader.GetSpacing(), factors))
+        origin = tuple(v * f if f else 0. for v, f in zip(reader.GetOrigin(), factors))
+        sample = sitk.Image([1, 1], reader.GetPixelID())
+        dtype = sitk.GetArrayViewFromImage(sample).dtype.name
+        return Scene(str(self.path), 0, self.path.stem, self.family,
+                     (1, 1, *reversed(reader.GetSize())), dtype, [channel(0)],
+                     spacing[::-1], origin=origin[::-1])
 
     def _ims(self):
         h = self.handle
@@ -320,21 +394,39 @@ class Dataset:
             series.dtype.name,
             [channel(i) for i in range(shape[1])],
         )
+        scene.bigtiff = tf.is_bigtiff
         if tf.is_ome:
             from ome_types import from_xml
 
-            ome_info(scene, from_xml(tf.ome_metadata).images[index])
+            if self.ome is None:
+                self.ome = from_xml(tf.ome_metadata)
+            ome_info(scene, self.ome.images[index])
         else:
             shaped = (tf.shaped_metadata[index] or {}) if tf.is_shaped else {}
+            self.imagej = tf.imagej_metadata
+            ij = self.imagej or {}
             meta = shaped.get("deconflow", {})
+            if "deconflow" in ij:
+                meta = json.loads(ij["deconflow"])
+            if "name" in meta:
+                scene.name = meta["name"]
             for key in ("channels", "spacing", "times", "acquired", "origin", "planes"):
                 if key in meta:
                     setattr(scene, key, meta[key])
+            if not meta and ij:
+                labels = ij.get("Labels", [])
+                luts = ij.get("LUTs", [])
+                for i, entry in enumerate(scene.channels):
+                    # Only repeated channel labels identify a channel unambiguously.
+                    per_channel = labels[i::shape[1]]
+                    if per_channel and per_channel[0] and len(set(per_channel)) == 1:
+                        entry["name"] = per_channel[0]
+                    if i < len(luts) and np.shape(luts[i]) == (3, 256):
+                        entry["color"] = tuple(float(v) / 255 for v in luts[i][:, -1])
             if "spacing" not in meta:
                 page = series.pages[0]
                 unit = page.tags.get("ResolutionUnit")
                 um = {2: 25400.0, 3: 10000.0}.get(unit.value if unit else None)
-                ij = tf.imagej_metadata or {}
                 image_unit = ij.get("unit")
                 z_unit = ij.get("zunit", image_unit)
                 z_um = imagej_unit_factor(z_unit, "um") if z_unit else um
@@ -387,7 +479,8 @@ class Dataset:
             channels,
         )
         if self.family == "Bio-Formats":
-            ome_info(scene, img.reader.ome_metadata.images[index])
+            self.ome = img.reader.ome_metadata
+            ome_info(scene, self.ome.images[index])
         else:
             attrs = img.reader.metadata.attributes
             attrs = attrs.get("ome", attrs)
@@ -441,6 +534,9 @@ class Dataset:
             data = dataset[tuple(slice(0, n) for n in self.scene.shape[2:])]
             if data.dtype == np.int8:
                 data = data.view(np.uint8)
+        elif self.family == "ITK":
+            import SimpleITK as sitk
+            data = sitk.GetArrayFromImage(self.handle.Execute())
         elif self.family in ("TIFF", "BigTIFF", "OME-TIFF"):
             import zarr
 
@@ -462,36 +558,36 @@ class Dataset:
         return np.asarray(data).reshape(self.scene.shape[2:])
 
 
-def input_candidates(folder, supported, recursive, on_error):
+def input_candidates(folder, recursive, on_error):
     for directory, subdirs, files in folder.walk(on_error=on_error):
         # A Zarr store is one dataset, including stores without a .zarr suffix.
         # Symlinked directories are listed as files and are never traversed.
-        candidates = []
-        for name in sorted(set(subdirs) | set(files)):
+        directories = set(subdirs)
+        stores = set()
+        for name in sorted(directories.union(files)):
             if name.startswith("."):
                 continue
             path = directory / name
-            if path.is_dir():
-                if path.suffix.lower() == ".zarr" or any(
+            suffix = path.suffix.lower()
+            if name in directories or (suffix == ".zarr" and path.is_dir()):
+                if suffix == ".zarr" or any(
                     (path / marker).is_file() for marker in (".zattrs", ".zgroup", "zarr.json")
                 ):
-                    candidates.append(path)
-            elif path.suffix.lower() in supported:
-                candidates.append(path)
-        stores = {path.name for path in candidates}
+                    stores.add(name)
+                    yield path
+            elif suffix in ACQUISITION_EXTENSIONS or name.lower().endswith(COMPOUND_EXTENSIONS):
+                yield path
+            elif suffix == ".hdr" and path.with_suffix(".img").is_file():
+                # The Analyze header and pixel data form one volume.
+                yield path
         subdirs[:] = sorted(name for name in subdirs
                             if recursive and not name.startswith(".") and name not in stores)
-        yield from candidates
 
 
 def discover(folder, on_error=print, *, recursive=False):
-    from bioio_bioformats.reader_metadata import ReaderMetadata
-
     folder = Path(folder).resolve()
-    supported = {e.strip().lower() for e in ReaderMetadata.get_supported_extensions()}
-    supported.update(TIFF_EXTENSIONS | {".ims"})
     seen, groups = set(), []
-    for path in input_candidates(folder, supported, recursive, on_error):
+    for path in input_candidates(folder, recursive, on_error):
         label = input_path_label(path, folder)
         try:
             if path.resolve() in seen:

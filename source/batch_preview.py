@@ -59,9 +59,11 @@ class BatchPreview:
 
     def capture_raw(self, index, volume):
         np.save(self.directory / "sample" / f"raw-{index}.npy",
-                np.asarray(volume, dtype=np.float32), allow_pickle=False)
+                np.asarray(volume), allow_pickle=False)
 
     def capture_result(self, index, volume):
+        if volume.dtype.kind == "f":
+            volume = np.nan_to_num(volume, nan=0., posinf=0., neginf=0.)
         low, high = float(volume.min()), float(volume.max())
         if low == high:
             low, high = (0., high) if high > 0 else (low, low + 1.)

@@ -91,7 +91,7 @@ def decode_queue(data, schema):
         inputs = [dict(path=p, index=i) for p, i in state["selected"]]
         for position in saved["disambiguate"]:
             inputs[position]["disambiguate"] = True
-        request = ProcessingSettings(schema, state).batch_request(inputs, external)
+        request = ProcessingSettings(schema, state).batch_request(inputs, external, [])
         jobs.append(Job(saved["name"], state, request, checked=saved["checked"]))
     return jobs, data["continue_on_error"]
 
