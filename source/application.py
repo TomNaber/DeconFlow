@@ -24,11 +24,13 @@ from tkinter.scrolledtext import ScrolledText
 
 from app_version import __version__, APP_NAME, AUTHOR, REPOSITORY_URL
 from source.channel_adjustment import ChannelAdjustment, NEUTRAL_CONTRAST, contrast_range
-from source.scene_io import discover, OUTPUT_FORMATS
+from source.scene_io import channel as scene_channel, discover, OUTPUT_FORMATS
+from source.processing_settings import ProcessingSettings
 from source.edit_ims_channels import NAMED_COLORS
 from source.median_kernels import MEDIAN_KERNELS, kernel_label
 from source.platform_support import process_session_options, stop_process_tree
 from source.input_selector import InputSelector
+from source.job_queue import JobQueue
 from source.interaction import scroll_pixels
 from source.preview import Preview
 from source.psf_channels import read_psf_channels
@@ -210,6 +212,7 @@ class Application:
         self.scanning = False
         self.input_folder = None
         self.input_scenes = []
+        self.preset_channels = []
         self.unchecked_inputs = set()
         self.scene_settings = {}
         self.settings_scene = None
@@ -264,8 +267,13 @@ class Application:
         left.grid(row=0,column=0,sticky='nsew',padx=(10,5),pady=10)
         left.columnconfigure(0,weight=1)
         left.rowconfigure(0,weight=1)
-        outer = ttk.Notebook(left)
-        outer.grid(row=0,column=0,sticky='nsew')
+        editor = ttk.Frame(left)
+        editor.grid(row=0,column=0,sticky='nsew')
+        editor.columnconfigure(0,weight=1)
+        editor.rowconfigure(1,weight=1)
+        self.jobs = JobQueue(self,editor)
+        outer = ttk.Notebook(editor)
+        outer.grid(row=1,column=0,sticky='nsew')
         # Native themes can draw the notebook border inside its widget bounds.
         notebook_padding = w.tk.splitlist(ttk.Style(w).lookup('TNotebook','padding') or '0')
         side_padding = (notebook_padding[0], notebook_padding[2] if len(notebook_padding)>2 else notebook_padding[0])
@@ -297,12 +305,16 @@ class Application:
                              '<Shift-MouseWheel>','<Shift-Button-4>','<Shift-Button-5>'):
                 w.bind_class(widget_class,sequence,self.scroll_field)
         self.setup = self.group('Setup')
-        _,holder = self.field(self.setup,'Deconvolution',0,'INPUT_DIR','Z-stacks',ROOT/'examples',str,'directory')
+        presets = ttk.Frame(self.setup)
+        presets.grid(row=0,column=0,columnspan=2,sticky='w')
+        ttk.Button(presets,text='Save settings…',command=self.jobs.save_settings_file).pack(side='left')
+        ttk.Button(presets,text='Load settings…',command=self.jobs.load_settings_file).pack(side='left',padx=5)
+        _,holder = self.field(self.setup,'Deconvolution',1,'INPUT_DIR','Z-stacks',ROOT/'examples',str,'directory')
         ttk.Button(holder,text='Refresh',command=self.refresh_input).pack(side='left',padx=(4,0))
-        self.field(self.setup,'Deconvolution',1,'OUTPUT_DIR','Output folder','',str,'directory')
-        self.field(self.setup,'Deconvolution',2,'OUTPUT_FORMAT','Output format','Follow input')
-        self.field(self.setup,'Deconvolution',3,'OVERWRITE','Overwrite existing output',False,bool)
-        self.field(self.setup,'Deconvolution',4,'FIJI_MEMORY','ImageJ max memory (GB)',default_memory_gb(),float)
+        self.field(self.setup,'Deconvolution',2,'OUTPUT_DIR','Output folder','',str,'directory')
+        self.field(self.setup,'Deconvolution',3,'OUTPUT_FORMAT','Output format','Follow input')
+        self.field(self.setup,'Deconvolution',4,'OVERWRITE','Overwrite existing output',False,bool)
+        self.field(self.setup,'Deconvolution',5,'FIJI_MEMORY','ImageJ max memory (GB)',default_memory_gb(),float)
         self.psf_setup = self.group('PSF setup')
         radios = ttk.Frame(self.psf_setup)
         radios.pack(fill='x')
@@ -474,7 +486,7 @@ class Application:
             left = self.channel_adjustment.master
             actions_height = self.run_button.master.winfo_reqheight()
             # Preserve room for the settings viewport, even when the rows scroll.
-            available = left.winfo_height() - actions_height - self.console.winfo_reqheight() - 165
+            available = left.winfo_height() - actions_height - self.console.winfo_reqheight() - self.jobs.bar.winfo_reqheight() - 165
             self.channel_adjustment.fit_height(available)
         width = self.settings_canvas.winfo_width()
         viewport_height = self.settings_canvas.winfo_height()
@@ -633,6 +645,12 @@ class Application:
         if self.loading:
             return
         if name=='INPUT_DIR':
+            if self.preset_channels:
+                # Keep the preset's parameters for overlapping channel indices
+                # when the user chooses another acquisition folder.
+                self.settings_scene = None
+                self.scene_settings.clear()
+                self.unchecked_inputs.clear()
             self.refresh_input()
         self.invalidate(psf=group=='PSF generation' or name=='INPUT_DIR',
                         preview=name not in ('OUTPUT_DIR','OUTPUT_FORMAT','OVERWRITE'))
@@ -746,7 +764,7 @@ class Application:
         if self.batch_locked:
             return
         value = self.fields['Deconvolution']['INPUT_DIR'][0].get().strip()
-        folder = Path(value).expanduser().absolute() if value else ROOT/'examples'
+        folder = Path(value).expanduser().absolute() if value else None
         self.input_folder = folder
         self.scan_generation += 1
         generation = self.scan_generation
@@ -760,8 +778,8 @@ class Application:
                     return
                 folder_resolved = folder
                 try:
-                    folder_resolved = folder.resolve()
-                    scenes = discover(folder_resolved,messages.append,recursive=True)
+                    folder_resolved = folder.resolve() if folder else None
+                    scenes = discover(folder_resolved,messages.append,recursive=True) if folder_resolved and folder_resolved.is_dir() else []
                 except Exception as error:
                     messages.append(str(error))
                     scenes = []
@@ -789,7 +807,11 @@ class Application:
                 self.assignments = {'internal':{}, 'external':{}}
             self.settings_scene = key
         self.input_spacing = {}
-        self.active_channels = list(scene.channels) if scene else []
+        self.active_channels = list(scene.channels) if scene else [
+            scene_channel(i,name) for i,name in enumerate(self.preset_channels)]
+        reconnecting = bool(scene and self.preset_channels)
+        if reconnecting:
+            self.preset_channels = [c['name'] for c in scene.channels]
         self.session.set_scope(scene.key if scene else None)
         if scene:
             for name,value in zip(('Z_STEP_UM','XY_PIXEL_SIZE_UM'), (scene.spacing[0],scene.spacing[2])):
@@ -797,7 +819,15 @@ class Application:
                     self.input_spacing[name] = value
         signature = [c['name'] for c in self.active_channels]
         if signature and signature != self.signature:
-            self.assignments = {'internal':{},'external':{}}
+            if reconnecting:
+                # Match saved settings to real channels by index, even when the
+                # acquisition software uses different channel names.
+                for mapping in (self.preferences,self.definitions,*self.assignments.values()):
+                    for key in list(mapping):
+                        if int(key) >= len(signature):
+                            del mapping[key]
+            else:
+                self.assignments = {'internal':{},'external':{}}
             self.signature = signature
         self.enabled_vars.clear()
         for channel in self.active_channels:
@@ -839,7 +869,7 @@ class Application:
             self.refresh_external()
 
     def refresh_external(self):
-        self.import_display.set('; '.join(self.imported_files))
+        self.import_display.set('; '.join(p for p in self.imported_files if Path(p).is_file()))
         try:
             self.imported_catalog = read_psf_channels(self.imported_files,validate=True)
             self.import_error = None
@@ -1153,52 +1183,14 @@ class Application:
         self.post_panel.columnconfigure(2,minsize=kernel_minimum)
         refresh_columns()
 
+    def processing_settings(self):
+        return ProcessingSettings(self.fields,self.jobs.editor_state(selection=False))
+
     def read_field(self,group,name):
-        var,kind,label = self.fields[group][name]
-        try:
-            value = kind(var.get())
-            if kind is str:
-                value = value.strip()
-                if not value:
-                    raise ValueError()
-            elif kind in (int,float):
-                if not math.isfinite(value) or value<0 or (value==0 and name not in ('IMAGING_DEPTH_UM','RLTV_REGULARIZATION')):
-                    raise ValueError()
-            if name in ('PSF_SIZE_Z','PSF_SIZE_XY','OVERSAMPLE_FACTOR') and value % 2 == 0:
-                raise ValueError()
-            return value
-        except (ValueError,tk.TclError):
-            if name in ('PSF_SIZE_Z','PSF_SIZE_XY','OVERSAMPLE_FACTOR'):
-                raise ValueError(f'Enter a positive odd whole number for {label}.') from None
-            raise ValueError(f'Enter a valid value for {label}.') from None
+        return self.processing_settings().read_field(group,name)
 
     def generator_settings(self):
-        if not self.active_channels:
-            raise ValueError('Select a Z-stack with readable channel metadata.')
-        settings = {name:self.read_field('PSF generation',name) for name in self.fields['PSF generation']}
-        settings['SCAN_DIRECTION'] = settings['SCAN_DIRECTION'].lower()
-        if settings['SCAN_DIRECTION'] not in ('up','down'):
-            raise ValueError('Select Up or Down for axial scan direction.')
-        # Display scan direction in the input stack's reversed Z convention.
-        settings['SCAN_DIRECTION'] = {'up':'down','down':'up'}[settings['SCAN_DIRECTION']]
-        settings['CHANNELS'] = []
-        for c in self.active_channels:
-            definition = self.definitions[str(c['index'])]
-            input_index = definition['input_index']
-            if not self.preferences[str(input_index)].get('enabled',True):
-                continue
-            name = str(definition['name']).strip()
-            try:
-                excitation,emission = (float(definition[k]) for k in ('excitation_nm','emission_nm'))
-                if not name or not all(math.isfinite(v) and v>0 for v in (excitation,emission)):
-                    raise ValueError()
-            except (ValueError,TypeError):
-                raise ValueError(f"Enter a channel name and positive wavelengths for C{input_index+1}.") from None
-            settings['CHANNELS'].append(dict(index=input_index,name=name,excitation_nm=excitation,emission_nm=emission))
-        if not settings['CHANNELS']:
-            raise ValueError('Select at least one input channel.')
-        settings['CHANNELS'].sort(key=lambda channel:channel['index'])
-        return settings
+        return self.processing_settings().generator_settings()
 
     def enabled_indices(self):
         return [c['index'] for c in self.active_channels if self.preferences[str(c['index'])].get('enabled',True)]
@@ -1239,66 +1231,7 @@ class Application:
         return result
 
     def deconvolution_settings(self,indices,batch=False,catalog=None,require_psfs=True):
-        names = list(self.fields['Deconvolution']) if batch else ['FIJI_MEMORY','RLTV_NON_CIRCULANT']
-        settings = {name:self.read_field('Deconvolution',name) for name in names}
-        settings['FIJI_MEMORY'] = memory_argument(settings['FIJI_MEMORY'])
-        if not indices and not batch:
-            raise ValueError('Select at least one input channel.')
-        settings.update(POST_PROCESSING=True,CHANNEL_INDICES=list(indices),CHANNEL_ITERATIONS={},CHANNEL_REGULARIZATION={},
-                        RLTV_REGULARIZATION=self.default_regularization,OUTPUT_CHANNEL_NAMES={},CHANNEL_POST_PROCESSING={})
-        if batch:
-            settings.pop('OUTPUT_CHANNEL_NAMES')
-            settings['CHANNEL_EDITS'] = {}
-            defaults = []
-            for axis in ('Z_STEP_UM','XY_PIXEL_SIZE_UM','XY_PIXEL_SIZE_UM'):
-                value = self.fields['PSF generation'][axis][0].get()
-                defaults.append(float(value) if value and not self.auto_spacing_vars[axis].get() else None)
-            settings['SPACING_FALLBACK'] = defaults
-        for index in indices:
-            pref = self.preferences[str(index)]
-            try:
-                iterations = int(pref.get('iterations',20)) if pref.get('enabled',True) else 20
-                if iterations<1:
-                    raise ValueError()
-            except (ValueError,TypeError):
-                raise ValueError(f'Enter positive whole-number iterations for C{index+1}.') from None
-            try:
-                regularization = float(pref.get('regularization',self.default_regularization)) if pref.get('enabled',True) else self.default_regularization
-                if not math.isfinite(regularization) or regularization<0:
-                    raise ValueError()
-            except (ValueError,TypeError):
-                raise ValueError(f'Enter non-negative regularization for C{index+1}.') from None
-            settings['CHANNEL_REGULARIZATION'][str(index)] = regularization
-            name = pref['name'].strip()
-            method = pref.get('post_filter','None')
-            if not pref.get('post_enabled',method!='None'):
-                method = 'None'
-            kernel = kernel_label(pref.get('post_kernel','3x3x1'))
-            if method not in ('None','Median filter','Gaussian filter','Bilateral filter'):
-                raise ValueError(f'Select a valid filter and kernel for C{index+1}.')
-            post = dict(filter=method,kernel=kernel)
-            if method in ('Gaussian filter','Bilateral filter'):
-                sigma_pixels = min(10,max(.25,float(pref.get('post_sigma_pixels',1.0))))
-                if not math.isfinite(sigma_pixels) or not .249999999999<=sigma_pixels<=10.000000001:
-                    raise ValueError(f'Filter width must be between 0.25 and 10 XY pixels for C{index+1}.')
-                xy = self.read_field('PSF generation','XY_PIXEL_SIZE_UM')
-                post.update(sigma_um=sigma_pixels*xy,xy_pixel_size_um=xy)
-                if method=='Bilateral filter':
-                    sigma_intensity = float(pref.get('post_sigma_intensity',1000.0))
-                    if not math.isfinite(sigma_intensity) or sigma_intensity<=0:
-                        raise ValueError(f'Bilateral intensity tolerance must be positive for C{index+1}.')
-                    post['sigma_intensity'] = sigma_intensity
-            settings['CHANNEL_POST_PROCESSING'][str(index)] = post
-            if not name:
-                name = next(c['name'] for c in self.active_channels if c['index']==index)
-            settings['CHANNEL_ITERATIONS'][str(index)] = iterations
-            if batch:
-                edit = {'name':name} if pref['name'].strip() else {}
-                if pref['color']!='Original':
-                    edit['color'] = pref['color']
-                settings['CHANNEL_EDITS'][str(index)] = edit
-            else:
-                settings['OUTPUT_CHANNEL_NAMES'][str(index)] = name
+        settings = self.processing_settings().deconvolution_settings(indices,batch)
         if require_psfs and not any(i in self.enabled_indices() for i in indices):
             settings['PSF_FILES'] = [None] * len(indices)
         elif require_psfs:
@@ -1312,44 +1245,51 @@ class Application:
     def preview_settings(self):
         return self.deconvolution_settings(self.preview.selected_channels)
 
+    def prepare_request(self,kind,automatic=False,single=False,*,snapshot=False):
+        selected_path = self.preview.selected_path if single else None
+        if self.scanning:
+            raise ValueError('Wait for input discovery to finish.')
+        if single and (selected_path is None or not selected_path.exists()):
+            raise ValueError('Select an existing image in the preview to run single-image processing.')
+        if kind == 'batch':
+            input_files = self.batch_input_files(single)
+            if not input_files:
+                raise ValueError('Check at least one Z-stack to process.')
+        indices = self.preview.selected_channels if kind=='preview' else (self.enabled_indices() if kind=='view' else self.processing_indices())
+        if not indices and kind != 'batch':
+            raise ValueError('Select at least one input channel.')
+        if indices and not self.can_resolve(indices):
+            if self.source.get()=='internal':
+                self.generator_settings()
+            raise ValueError((self.import_error if self.source.get()=='external' else None) or 'Select a PSF for each enabled channel.')
+        if kind == 'batch':
+            if not snapshot and not self.fields['Deconvolution']['OUTPUT_DIR'][0].get().strip():
+                folder = filedialog.askdirectory(parent=self.window,title='Select batch output folder')
+                if not folder:
+                    return
+                self.fields['Deconvolution']['OUTPUT_DIR'][0].set(folder)
+            external = ({i:self.selected_assignment(i) for i in self.enabled_indices()}
+                        if self.source.get()=='external' else {})
+            request = self.processing_settings().batch_request(input_files, external)
+        else:
+            generator = self.generator_settings() if self.source.get()=='internal' and any(i in self.enabled_indices() for i in indices) else None
+            settings = None if kind=='view' else self.deconvolution_settings(indices,require_psfs=False)
+            request = dict(kind=kind,generator=generator,settings=settings,indices=indices)
+        request.update(single=single,automatic=automatic,started=perf_counter(),revision=self.revision,
+                       preview_revision=self.preview.revision,psf_revision=self.psf_revision)
+        return request
+
     def request(self,kind,automatic=False,single=False):
         if kind in ('view','batch'):
             self.cancel_psf_sync()
         if self.batch_locked:
             return
         try:
-            selected_path = self.preview.selected_path if single else None
-            if self.scanning:
-                raise ValueError('Wait for input discovery to finish.')
-            if single and (selected_path is None or not selected_path.exists()):
-                raise ValueError('Select an existing image in the preview to run single-image processing.')
-            if kind == 'batch':
-                input_files = self.batch_input_files(single)
-                if not input_files:
-                    raise ValueError('Check at least one Z-stack to process.')
-            indices = self.preview.selected_channels if kind=='preview' else (self.enabled_indices() if kind=='view' else self.processing_indices())
-            if not indices and kind != 'batch':
-                raise ValueError('Select at least one input channel.')
-            if indices and not self.can_resolve(indices):
-                if self.source.get()=='internal':
-                    self.generator_settings()
-                raise ValueError((self.import_error if self.source.get()=='external' else None) or 'Select a PSF for each enabled channel.')
-            generator = self.generator_settings() if self.source.get()=='internal' and any(i in self.enabled_indices() for i in indices) else None
-            if kind=='batch' and not self.fields['Deconvolution']['OUTPUT_DIR'][0].get().strip():
-                folder = filedialog.askdirectory(parent=self.window,title='Select batch output folder')
-                if not folder:
-                    return
-                self.fields['Deconvolution']['OUTPUT_DIR'][0].set(folder)
-            settings = None if kind=='view' else self.deconvolution_settings(indices,batch=kind=='batch',require_psfs=False)
+            request = self.prepare_request(kind,automatic,single)
+            if request is None:
+                return
+            generator = request['generator']
             if kind=='batch':
-                settings['INPUT_FILES'] = input_files
-            if kind=='batch' and generator and self.export_enabled.get() and not self.export_folder.get().strip():
-                raise ValueError('Select a folder for exporting generated PSFs.')
-            request = dict(kind=kind,single=single,automatic=automatic,started=perf_counter(),revision=self.revision,preview_revision=self.preview.revision,
-                           generator=generator,settings=settings,indices=indices,psf_revision=self.psf_revision)
-            if kind=='batch':
-                settings['PSF_SOURCE'] = 'internal' if generator else 'external'
-                settings['PSF_GENERATION_PARAMETERS'] = generator
                 self.preview.cancel_deconvolution()
                 self.set_batch_locked(True)
             if self.process:
@@ -1374,16 +1314,18 @@ class Application:
 
     def resolve(self,request):
         generator = request['generator']
-        if request['kind']!='view' and not any(i in self.enabled_indices() for i in request['indices']):
+        if ((request['kind']=='batch' and not generator) or
+                (request['kind']=='preview' and not any(i in self.enabled_indices() for i in request['indices']))):
             self.continue_request(request,[])
             return
-        catalog = self.session.get(generator) if generator else self.imported_catalog
+        session = request.get('session',self.session)
+        catalog = session.get(generator) if generator else self.imported_catalog
         if catalog:
             if generator:
                 self.log('Using cached internal PSFs.\n')
             self.continue_request(request,catalog)
         elif generator:
-            self.launch(self.session.worker_settings(generator),'generate',request)
+            self.launch(session.worker_settings(generator),'generate',request)
         else:
             raise ValueError('Select external PSFs.')
 
@@ -1396,7 +1338,14 @@ class Application:
     def continue_request(self,request,catalog):
         if not self.current(request):
             return
-        assignments = self.resolved_assignments(catalog,request['indices'],processing=request['kind']!='view')
+        if request['kind']=='batch':
+            by_index = {c['index']:c['psf_file'] for c in catalog} if request['generator'] else request['external']
+            assignments = {i:by_index[i] if i in request['enabled'] else None for i in request['indices']}
+            for i,path in assignments.items():
+                if i in request['enabled'] and (not path or not Path(path).is_file()):
+                    raise ValueError(f'Select an available PSF for C{i+1}.')
+        else:
+            assignments = self.resolved_assignments(catalog,request['indices'],processing=request['kind']!='view')
         if request['kind']=='preview':
             self.preview.deconvolve_resolved(automatic=request['automatic'])
         elif request['kind']=='view':
@@ -1425,10 +1374,14 @@ class Application:
             self.view_threads.append(thread)
             thread.start()
         else:
-            if request['generator'] and self.export_enabled.get():
-                folder = Path(self.export_folder.get().strip()).expanduser()
+            if request['export']:
+                folder = Path(request['export']).expanduser().resolve()
                 existing = [Path(c['psf_file']).name for c in catalog if (folder/Path(c['psf_file']).name).exists()]
-                if existing and not messagebox.askyesno('Replace exported PSFs?', 'Replace these files?\n'+'\n'.join(existing),parent=self.window):
+                if self.jobs.active:
+                    self.jobs.stage('Exporting PSFs')
+                    if any(folder/name not in self.jobs.replacements for name in existing):
+                        raise ValueError('A PSF destination changed after validation. Check the export folder.')
+                elif existing and not messagebox.askyesno('Replace exported PSFs?', 'Replace these files?\n'+'\n'.join(existing),parent=self.window):
                     self.log('Batch stopped: PSF export declined.\n')
                     self.set_batch_locked(False)
                     return
@@ -1438,6 +1391,7 @@ class Application:
             self.launch(settings,'batch',request)
 
     def start_export(self,request,catalog,assignments,folder):
+        approved = self.jobs.replacements if self.jobs.active else None
         task = dict(request=request,cancel=threading.Event(),folder=folder,count=len(catalog),
                     settings=dict(request['settings'],PSF_FILES=list(assignments.values()),module='batch_deconvolve_ims'))
         self.export_task = task
@@ -1455,7 +1409,10 @@ class Application:
                         shutil.copy2(entry['psf_file'],temporary)
                         if task['cancel'].is_set():
                             break
-                        temporary.replace(folder/Path(entry['psf_file']).name)
+                        target = folder/Path(entry['psf_file']).name
+                        if approved is not None and target.exists() and target not in approved:
+                            raise FileExistsError(f'PSF destination changed after validation: {target}')
+                        temporary.replace(target)
                     finally:
                         temporary.unlink(missing_ok=True)
             except Exception as exception:
@@ -1465,6 +1422,8 @@ class Application:
         self.update_activity()
 
     def launch(self,settings,stage,request):
+        if self.jobs.active:
+            self.jobs.stage('Processing' if stage=='batch' else 'Generating PSFs')
         if stage == 'batch':
             handoff = self.preview.begin_batch()
             settings = dict(settings, PREVIEW_HANDOFF=handoff)
@@ -1509,6 +1468,9 @@ class Application:
             self.window.after(2000,lambda:stop_process_tree(child.pid,force=True) if self.process is child and child.poll() is None else None)
 
     def cancel(self):
+        if self.jobs.active:
+            self.jobs.stop.set()
+            self.jobs.show_status('Cancelling queue…')
         self.cancel_psf_sync()
         self.pending = None
         self.revision += 1
@@ -1521,12 +1483,16 @@ class Application:
             self.export_task['cancel'].set()
         self.preview.cancel_deconvolution()
         self.stop_worker()
-        if not self.process and not self.export_task:
+        if not self.process and not self.export_task and not self.jobs.active:
             self.set_batch_locked(False)
         self.log('\nCancelled pending work.\n')
         self.update_activity()
 
     def adopt_batch_channels(self, original):
+        if self.jobs.active:
+            # A queued sample can come from outside the editor's input folder.
+            self.preview.filename.set(original['label'])
+            return
         # Keep the processing recipe and its PSFs intact while adopting the
         # displayed sample's channel labels. New, preserved channels start off.
         definitions = {value.get('input_index', int(key)): dict(value)
@@ -1631,21 +1597,32 @@ class Application:
         if self.loading:
             return
         self.update_auto_spacing()
+        self.jobs.update_controls()
         self.update_channel_adjustment()
         indices = self.enabled_indices()
         ready = self.can_resolve(indices)
-        processing_ready = (bool(self.active_channels) and not self.scanning and not self.batch_locked
+        processing_ready = (bool(self.preview.selected_scene) and not self.scanning and not self.batch_locked
                             and (not self.processing_indices() or self.can_resolve(self.processing_indices())))
         self.run_button.configure(state='normal' if processing_ready else 'disabled')
         self.run_single_button.configure(state='normal' if processing_ready and self.preview.selected_path else 'disabled')
         self.psf_view.view_button.configure(state='normal' if ready and not self.scanning and not self.batch_locked and not self.view_loading else 'disabled')
         self.psf_view.sync_button.configure(state='disabled' if self.batch_locked or self.scanning else 'normal')
         busy = self.psf_sync_job is not None or self.process is not None or self.export_task is not None or self.view_loading or self.preview.busy=='deconvolve' or self.preview.pending is not None or self.preview.sync_job is not None
+        busy = busy or self.jobs.active
         self.cancel_button.configure(state='normal' if busy else 'disabled')
         self.preview.cancel_button.configure(state='normal' if busy else 'disabled')
         self.psf_view.cancel_button.configure(state='normal' if busy else 'disabled')
 
+    def finish_batch(self, error=None, cancelled=False):
+        if self.jobs.active:
+            self.jobs.finish_job(error, cancelled)
+        else:
+            self.set_batch_locked(False)
+            if error and not cancelled:
+                self.error(error)
+
     def poll(self):
+        self.jobs.poll_progress()
         for _ in range(500):
             try:
                 event = self.events.get_nowait()
@@ -1655,12 +1632,19 @@ class Application:
                 self.append_log(event)
                 continue
             kind = event[0]
+            if kind=='queue_checked':
+                self.jobs.checked(*event[1:])
+                continue
             if kind=='scan':
                 _, generation, folder, scenes, messages = event
                 if generation == self.scan_generation:
                     self.scanning = False
                     self.input_folder, self.input_scenes = folder, scenes
+                    if self.jobs.loading_state:
+                        self.jobs.restore_selection()
                     self.update_input_preview()
+                    if self.jobs.loading_state:
+                        self.jobs.restore_reference()
                     self.preview.set_disabled(self.batch_locked)
                     for message in messages:
                         self.log(f'Cannot read {message}\n')
@@ -1668,6 +1652,7 @@ class Application:
                     self.log(f"Found {datasets} dataset{'' if datasets == 1 else 's'} containing "
                              f"{len(scenes)} image{'' if len(scenes) == 1 else 's'} in {folder}\n")
                     self.select_scene()
+                    self.jobs.scanned()
                 continue
             if kind=='exported':
                 task,error = event[1:]
@@ -1676,17 +1661,15 @@ class Application:
                 self.export_task = None
                 if task['cancel'].is_set():
                     self.log('PSF export cancelled. Batch stopped.\n')
-                    self.set_batch_locked(False)
+                    self.finish_batch(cancelled=True)
                 elif error:
-                    self.set_batch_locked(False)
-                    self.error(f'PSF export failed: {error}')
+                    self.finish_batch(f'PSF export failed: {error}')
                 else:
                     self.log(f"Exported {task['count']} PSFs to {task['folder']}\n")
                     try:
                         self.launch(task['settings'],'batch',task['request'])
-                    except OSError as error:
-                        self.set_batch_locked(False)
-                        self.error(str(error))
+                    except Exception as error:
+                        self.finish_batch(str(error))
                 self.update_activity()
                 continue
             if kind in ('view','view_error'):
@@ -1705,20 +1688,22 @@ class Application:
                 try:
                     if event[2]==0 and not cancelled:
                         if running['stage']=='generate':
-                            catalog = self.session.publish(running['request']['generator'],running['settings']['OUTPUT_DIR'],running['settings'])
+                            session = running['request'].get('session',self.session)
+                            catalog = session.publish(running['request']['generator'],running['settings']['OUTPUT_DIR'],running['settings'])
                             for request in running['waiters'].values():
                                 self.continue_request(request,catalog)
                         else:
                             elapsed = perf_counter() - running['request']['started']
                             self.log(f'Run finished successfully in {elapsed:.1f}s total (including preparation and saving).\n')
-                            self.set_batch_locked(False)
+                            self.finish_batch()
                     else:
                         self.log('Job cancelled.\n' if cancelled else f'Job failed (exit code {event[2]}). See output above.\n')
-                        if self.pending is None:
+                        if self.jobs.active:
+                            self.finish_batch(f"Worker exited with code {event[2]}. See the console or report.", cancelled)
+                        elif self.pending is None and not self.jobs.loading_state:
                             self.set_batch_locked(False)
                 except Exception as error:
-                    self.set_batch_locked(False)
-                    self.error(str(error))
+                    self.finish_batch(str(error))
                 if running['stage']=='generate':
                     shutil.rmtree(running['settings']['OUTPUT_DIR'],ignore_errors=True)
                 pending,self.pending = self.pending,None
@@ -1853,6 +1838,7 @@ class Application:
             for name,value in entries.items():
                 self.fields[group][name][0].set(value)
         self.scene_settings.clear()
+        self.preset_channels = []
         self.settings_scene = None
         self.preferences.clear()
         self.default_regularization = .002
@@ -1868,9 +1854,12 @@ class Application:
         self.refresh_input()
 
     def close(self):
-        if self.process or self.export_task:
+        if self.process or self.export_task or self.jobs.active:
             messagebox.showinfo('Job running','Cancel the current job or wait for it to finish before closing.',parent=self.window)
             return
+        if any(job.status!='Completed' or job.checked for job in self.jobs.items):
+            if not messagebox.askyesno('Discard job queue?', 'Quitting will discard unfinished jobs. Quit anyway?',parent=self.window):
+                return
         self.cancel_psf_sync()
         self.field_widgets['INPUT_DIR'].close()
         self.preview.close()

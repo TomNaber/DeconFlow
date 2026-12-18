@@ -25,7 +25,7 @@ class InputSelector(ttk.Menubutton):
         self.folder, self.scenes, self.unchecked, self.scanning = folder, scenes, unchecked, scanning
         if not scanning:
             selected = sum(scene.key not in unchecked for scene in scenes)
-            self.configure(text=f'{selected}/{len(scenes)} selected')
+            self.configure(text=f'{selected}/{len(scenes)} selected' if scenes else 'No Z-stacks loaded')
         elif folder_changed:
             self.configure(text='0/0 selected')
 

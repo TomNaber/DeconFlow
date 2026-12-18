@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import re
 from numbers import Integral
 from pathlib import Path
 from time import monotonic
@@ -10,6 +9,7 @@ import psfmodels as psfm
 import tifffile
 
 from console_progress import ProgressLine
+from psf_channels import psf_filename
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,9 +52,7 @@ def main():
 
     for index, channel in enumerate(CHANNELS):
         name = channel["name"]
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or f"channel{index + 1}"
-        input_index = channel.get("index", index)
-        filename = f"psf_C{input_index + 1}_{safe_name}.tif"
+        filename = psf_filename(channel, index)
         output_path = OUTPUT_DIR / filename
 
         label = f"Channel {index + 1}/{len(CHANNELS)} ({name})"

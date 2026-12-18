@@ -19,7 +19,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from source.scene_io import Dataset, discover
-from source.scene_export import destination, encode, output_dtype, publish, validate_output, write_scene
+from source.scene_export import destination, encode, output_dtype, processing_tag, publish, validate_output, write_scene
 
 from imagej_runtime import launch_command, java_environment, runtime_info
 from platform_support import process_session_options, stop_process_tree
@@ -34,6 +34,7 @@ SOURCE_DIR = Path(__file__).resolve().parent
 ROOT = SOURCE_DIR.parent
 INPUT_DIR = ROOT / "examples"
 PREVIEW_HANDOFF = None
+PROGRESS_FILE = None
 _preview = None
 INPUT_FILES = None  # Explicit input paths, or None to process the entire input folder.
 PSF_DIR = ROOT / "psfs"
@@ -289,6 +290,9 @@ def deconvolve(reader, output, channels, psfs, n_timepoints, n_channels, record=
     channel_maxima = [-np.inf] * n_channels
     for time_index in range(n_timepoints):
         for channel_index in range(n_channels):
+            progress(status="channel", index=file_index, channel=channel_index+1)
+            if _preview is not None:
+                _preview.attempt(_preview.activity, channel_index+1)
             name = str(channels[channel_index]["name"])
             label = (
                 f"File {file_index}/{n_files} "
@@ -339,6 +343,9 @@ def deconvolve(reader, output, channels, psfs, n_timepoints, n_channels, record=
                 record.setdefault('channel_timings', []).append(dict(
                     time_index=time_index, channel_index=channel_index,
                     total_seconds=elapsed, stages_seconds=timings))
+    progress(status="saving", index=file_index)
+    if _preview is not None:
+        _preview.attempt(_preview.activity)
     return channel_maxima
 
 
@@ -359,16 +366,7 @@ def preserve_original_channel_metadata(input_path, output_path, indices):
 def process_file(input_path, channels, psfs, record=None, *, file_index=1, n_files=1,
                  scene_index=0, disambiguate=False):
     record = {} if record is None else record
-    counts = {int(key): value for key, value in CHANNEL_ITERATIONS.items()}
-    iteration_tag = (str(next(iter(counts.values()))) if counts and len(set(counts.values())) == 1
-                     else "_".join(f"C{key + 1}-{value}" for key, value in sorted(counts.items()))
-                     if counts else str(ITERATIONS))
-    regularizations = {int(key): value for key,value in CHANNEL_REGULARIZATION.items()}
-    regularization_tag = (format(next(iter(regularizations.values())), '.10g')
-                          if regularizations and len(set(regularizations.values())) == 1
-                          else "_".join(f"C{key+1}-{value:.10g}" for key,value in sorted(regularizations.items()))
-                          if regularizations else format(RLTV_REGULARIZATION, '.10g'))
-    tag = f"iter{iteration_tag}_reg{regularization_tag}"
+    tag = processing_tag(CHANNEL_ITERATIONS, CHANNEL_REGULARIZATION, ITERATIONS, RLTV_REGULARIZATION)
     with Dataset(input_path) as reader:
         scene = reader.select(scene_index)
         family, name = destination(scene, OUTPUT_FORMAT, tag, disambiguate=disambiguate)
@@ -496,6 +494,12 @@ def mapped_volume(path, dtype, shape):
         array._mmap.close()
 
 
+def progress(**event):
+    if PROGRESS_FILE:
+        with open(PROGRESS_FILE, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event) + "\n")
+
+
 def main():
     global _preview
     batch_started = perf_counter()
@@ -513,6 +517,7 @@ def main():
         from batch_preview import BatchPreview
         _preview = BatchPreview(PREVIEW_HANDOFF, settings)
     report = BatchReport(OUTPUT_DIR, settings)
+    progress(report=str(report.path))
     print(f"Batch report: {report.path}", flush=True)
     with report.capture():
         try:
@@ -586,6 +591,7 @@ def run_batch(report):
     for file_index, ((input_path, scene_index), record) in enumerate(zip(scenes, report.data['files']), start=1):
         file_started = perf_counter()
         record.update(status='running', started_utc=timestamp())
+        progress(index=file_index, status="running", name=input_path.name)
         report.save()
         try:
             stat = input_path.stat()
@@ -608,6 +614,7 @@ def run_batch(report):
             stages['Other / cleanup'] = max(0.0, record['total_seconds'] - sum(stages.values()))
             print(f"{input_path.name} total: {record['total_seconds']:.1f}s ({record['status']}).", flush=True)
             record['finished_utc'] = timestamp()
+            progress(index=file_index, status=record["status"])
             report.save()
     if failed:
         raise RuntimeError(f"Batch finished with {len(failed)} failed files: {failed}")

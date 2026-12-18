@@ -18,6 +18,19 @@ SUFFIX = {
 }
 
 
+def processing_tag(iterations, regularizations, default_iterations=20, default_regularization=.002):
+    def label(values, default, fmt):
+        counts = {int(key): value for key, value in values.items()}
+        if not counts:
+            return format(default, fmt)
+        if len(set(counts.values())) == 1:
+            return format(next(iter(counts.values())), fmt)
+        return "_".join(f"C{key + 1}-{value:{fmt}}" for key, value in sorted(counts.items()))
+
+    return (f"iter{label(iterations, default_iterations, '')}"
+            f"_reg{label(regularizations, default_regularization, '.10g')}")
+
+
 def destination(scene, requested, tag, *, disambiguate=False):
     family = requested
     if family == "Follow input":

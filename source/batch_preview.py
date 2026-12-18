@@ -44,10 +44,14 @@ class BatchPreview:
             sleep(.05)
         return not rejected.exists()
 
+    def activity(self, channel=None):
+        label = self.path.name if channel is None else f"{self.path.name}, C{channel}"
+        publish(self.directory / "activity.json", {"path": str(self.path), "label": label})
+
     def start(self, path, index):
         self.index = index
         self.path = Path(path).resolve()
-        publish(self.directory / "activity.json", {"path": str(self.path), "label": f"{self.path.name} [{index+1}]"})
+        self.activity()
         self.discard()
         (self.directory / "sample").mkdir()
         if self.first:

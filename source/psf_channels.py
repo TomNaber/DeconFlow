@@ -5,6 +5,11 @@ from collections import Counter
 from pathlib import Path
 
 
+def psf_filename(channel, position):
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", channel["name"]).strip("_") or f"channel{position + 1}"
+    return f"psf_C{channel.get('index', position) + 1}_{safe_name}.tif"
+
+
 def load_psf_volume(path):
     import numpy as np
     import tifffile
